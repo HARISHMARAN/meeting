@@ -77,3 +77,4 @@ pytest -q backend/tests
 ## Environment
 
 Copy `.env.example` to `.env` and adjust as needed.
+# Meeting
