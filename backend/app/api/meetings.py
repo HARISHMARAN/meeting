@@ -7,12 +7,18 @@ from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select
 
 from app.core.database import get_session
-from app.models import Meeting, MeetingSummary, TranscriptSegment
-from app.schemas.meeting import MeetingCreate
+from app.models import AssistantEvent, Meeting, MeetingSummary, TranscriptSegment
+from app.schemas.assistant import AssistantContext
+from app.schemas.meeting import AssistantPrompt, EndMeetingResponse, MeetingCreate, TranscriptCreate
+from app.services.context_builder import ContextBuilder
 from app.services.export import export_service
+from app.services.llm import get_llm_provider
+from app.services.trigger_engine import TriggerEngine
 from app.workers.session_runtime import runtime_manager
 
 router = APIRouter(prefix="/api/meetings", tags=["meetings"])
+context_builder = ContextBuilder()
+trigger_engine = TriggerEngine()
 
 
 @router.post("")
@@ -30,6 +36,63 @@ def create_meeting(payload: MeetingCreate, session: Session = Depends(get_sessio
     return meeting
 
 
+@router.post("/{meeting_id}/transcript")
+def add_transcript_segment(
+    meeting_id: int,
+    payload: TranscriptCreate,
+    session: Session = Depends(get_session),
+) -> dict:
+    meeting = session.get(Meeting, meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    segment = TranscriptSegment(meeting_id=meeting_id, **payload.model_dump())
+    session.add(segment)
+    session.commit()
+    session.refresh(segment)
+
+    assistant_output: dict | None = None
+    trigger = trigger_engine.check(payload.text)
+    if trigger["should_run"] and meeting.assistant_mode != "passive":
+        segments = list(
+            session.exec(
+                select(TranscriptSegment)
+                .where(TranscriptSegment.meeting_id == meeting_id)
+                .order_by(TranscriptSegment.created_at)
+            ).all()
+        )
+        events = list(
+            session.exec(
+                select(AssistantEvent)
+                .where(AssistantEvent.meeting_id == meeting_id)
+                .order_by(AssistantEvent.created_at)
+            ).all()
+        )
+        base_context = context_builder.build(meeting.instruction_prompt, meeting.assistant_mode, segments, events)
+        assistant_context = AssistantContext(
+            instruction=base_context.instruction,
+            assistant_mode=base_context.assistant_mode,
+            recent_transcript=base_context.recent_transcript,
+            memory_summary=base_context.memory_summary,
+            extracted_signals=base_context.extracted_signals,
+            trigger_type=trigger["name"],
+        )
+        result = get_llm_provider().generate(assistant_context)
+        assistant_event = AssistantEvent(
+            meeting_id=meeting_id,
+            event_type=result.type,
+            trigger_type=trigger["name"],
+            input_context_json=assistant_context.model_dump(),
+            output_text=result.text,
+        )
+        session.add(assistant_event)
+        session.commit()
+        session.refresh(assistant_event)
+        assistant_output = {"type": result.type, "text": result.text}
+
+    return {"segment": segment, "assistant": assistant_output}
+
+
 @router.get("/{meeting_id}")
 def get_meeting(meeting_id: int, session: Session = Depends(get_session)) -> Meeting:
     meeting = session.get(Meeting, meeting_id)
@@ -44,6 +107,45 @@ def get_transcript(meeting_id: int, session: Session = Depends(get_session)) -> 
     return list(session.exec(statement).all())
 
 
+@router.post("/{meeting_id}/ask")
+def ask_assistant(meeting_id: int, payload: AssistantPrompt, session: Session = Depends(get_session)) -> dict:
+    meeting = session.get(Meeting, meeting_id)
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    segments = list(
+        session.exec(
+            select(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting_id).order_by(TranscriptSegment.created_at)
+        ).all()
+    )
+    events = list(
+        session.exec(
+            select(AssistantEvent).where(AssistantEvent.meeting_id == meeting_id).order_by(AssistantEvent.created_at)
+        ).all()
+    )
+    base_context = context_builder.build(meeting.instruction_prompt, meeting.assistant_mode, segments, events)
+    assistant_context = AssistantContext(
+        instruction=f"{base_context.instruction}\n\nUser prompt: {payload.prompt}",
+        assistant_mode=base_context.assistant_mode,
+        recent_transcript=base_context.recent_transcript,
+        memory_summary=base_context.memory_summary,
+        extracted_signals=base_context.extracted_signals,
+        trigger_type="user_prompt",
+    )
+    result = get_llm_provider().generate(assistant_context)
+    assistant_event = AssistantEvent(
+        meeting_id=meeting_id,
+        event_type=result.type,
+        trigger_type="user_prompt",
+        input_context_json=assistant_context.model_dump(),
+        output_text=result.text,
+    )
+    session.add(assistant_event)
+    session.commit()
+    session.refresh(assistant_event)
+    return {"type": result.type, "text": result.text}
+
+
 @router.get("/{meeting_id}/summary")
 def get_summary(meeting_id: int, session: Session = Depends(get_session)) -> MeetingSummary:
     statement = select(MeetingSummary).where(MeetingSummary.meeting_id == meeting_id).order_by(MeetingSummary.created_at.desc())
@@ -53,7 +155,7 @@ def get_summary(meeting_id: int, session: Session = Depends(get_session)) -> Mee
     return summary
 
 
-@router.post("/{meeting_id}/end")
+@router.post("/{meeting_id}/end", response_model=EndMeetingResponse)
 async def end_meeting(meeting_id: int, session: Session = Depends(get_session)) -> dict:
     meeting = session.get(Meeting, meeting_id)
     if not meeting:

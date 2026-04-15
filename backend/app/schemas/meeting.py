@@ -48,6 +48,25 @@ class MeetingSummaryRead(BaseModel):
     created_at: datetime
 
 
+class TranscriptCreate(BaseModel):
+    speaker_label: str = "unknown"
+    text: str
+    start_time_ms: int = 0
+    end_time_ms: int = 0
+    is_final: bool = True
+    confidence: float = 1.0
+
+
+class AssistantPrompt(BaseModel):
+    prompt: str
+
+
+class EndMeetingResponse(BaseModel):
+    status: str
+    meeting_id: int
+    summary_id: int
+
+
 class AssistantMessage(BaseModel):
     type: str
     text: str
@@ -61,4 +80,3 @@ class SessionStartMessage(BaseModel):
     instruction_prompt: str
     assistant_mode: str
     participants: list[str] = Field(default_factory=list)
-

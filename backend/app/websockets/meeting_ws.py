@@ -38,12 +38,25 @@ async def meeting_socket(websocket: WebSocket, meeting_id: int) -> None:
                 if message.get("text"):
                     payload = json.loads(message["text"])
                     msg_type = payload.get("type")
+                    legacy_event = payload.get("event")
+
+                    if legacy_event == "ping":
+                        await websocket.send_json({"event": "pong", "payload": {"meeting_id": meeting_id}})
+                        continue
 
                     if msg_type == "instruction:update":
                         meeting.instruction_prompt = payload.get("instruction_prompt", meeting.instruction_prompt)
                         session.add(meeting)
                         session.commit()
                         await websocket.send_json({"type": "session:ack", "message": "Instruction updated"})
+                        continue
+
+                    if legacy_event == "instruction:update":
+                        meeting.instruction_prompt = payload.get("payload", {}).get(
+                            "instruction_prompt", meeting.instruction_prompt
+                        )
+                        session.add(meeting)
+                        session.commit()
                         continue
 
                     if msg_type in {"transcript:partial", "transcript:final"}:
@@ -75,6 +88,9 @@ async def meeting_socket(websocket: WebSocket, meeting_id: int) -> None:
                                 )
                         continue
 
+                    if legacy_event in {"transcript:partial", "transcript:final"}:
+                        continue
+
                     if msg_type == "assistant:prompt":
                         assistant_event = await runtime_manager.maybe_generate_assistant(
                             session, meeting, "manual_prompt"
@@ -87,8 +103,15 @@ async def meeting_socket(websocket: WebSocket, meeting_id: int) -> None:
                         )
                         continue
 
+                    if legacy_event == "assistant:prompt":
+                        continue
+
                     if msg_type == "session:end":
                         await websocket.send_json({"type": "session:ack", "message": "Session ending"})
+                        await runtime_manager.close_meeting(meeting.id)
+                        break
+
+                    if legacy_event == "session:end":
                         await runtime_manager.close_meeting(meeting.id)
                         break
 
@@ -122,3 +145,4 @@ async def meeting_socket(websocket: WebSocket, meeting_id: int) -> None:
     finally:
         await runtime_manager.close_meeting(meeting_id)
         runtime_manager.unregister_socket(meeting_id, websocket)
+
